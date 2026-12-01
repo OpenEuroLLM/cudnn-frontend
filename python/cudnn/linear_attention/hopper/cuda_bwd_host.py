@@ -50,6 +50,8 @@ DH = 128  # head dim (K == V == 128)
 PNT = 512  # k_prep threads
 BNT = 512  # k_bwd threads
 SMEM_PREP = 220160
+# k_prep with -DKDA_BWD_A_SPLIT=1 (A kept as a bf16 head + tail for exactly marginal heads): one more 8 KB tile.
+SMEM_PREP_A_SPLIT = SMEM_PREP + 8192
 SMEM_SCAN = 198144
 SMEM_BWD = 230656
 
@@ -80,19 +82,20 @@ _NAME_EXPRESSIONS = (
 # already compiles the whole translation unit as device code.
 _BASE_OPTIONS = ("-std=c++17", "-default-device", "--use_fast_math", "-DNDEBUG")
 
-_DEFINES = (
-    "-DKDA_BWD_CHECK_CONSTANTS",
-    f"-DKDA_BWD_BT={BT}",
-    f"-DKDA_BWD_DH={DH}",
-    f"-DKDA_BWD_PNT={PNT}",
-    f"-DKDA_BWD_BNT={BNT}",
-    f"-DKDA_BWD_SMEM_PREP={SMEM_PREP}",
-    f"-DKDA_BWD_SMEM_SCAN={SMEM_SCAN}",
-    f"-DKDA_BWD_SMEM_BWD={SMEM_BWD}",
-)
+def _defines(a_split: bool = False):
+    return (
+        "-DKDA_BWD_CHECK_CONSTANTS",
+        f"-DKDA_BWD_BT={BT}",
+        f"-DKDA_BWD_DH={DH}",
+        f"-DKDA_BWD_PNT={PNT}",
+        f"-DKDA_BWD_BNT={BNT}",
+        f"-DKDA_BWD_SMEM_PREP={SMEM_PREP_A_SPLIT if a_split else SMEM_PREP}",
+        f"-DKDA_BWD_SMEM_SCAN={SMEM_SCAN}",
+        f"-DKDA_BWD_SMEM_BWD={SMEM_BWD}",
+    ) + (("-DKDA_BWD_A_SPLIT=1",) if a_split else ())
 
 _LOCK = threading.Lock()
-_LIBRARIES: Dict[int, "BwdLibrary"] = {}
+_LIBRARIES: Dict[Tuple[int, bool], "BwdLibrary"] = {}
 
 
 def _arch_for_device(device: int) -> str:
@@ -108,7 +111,7 @@ def _arch_for_device(device: int) -> str:
     return "sm_90a"
 
 
-def _compile(source: Path, arch: str) -> Tuple[bytes, Dict[str, str]]:
+def _compile(source: Path, arch: str, a_split: bool = False) -> Tuple[bytes, Dict[str, str]]:
     """Cubin plus the mangled name of every entry point.
 
     Both halves are cached together on disk: a cubin without its lowered names
@@ -120,7 +123,7 @@ def _compile(source: Path, arch: str) -> Tuple[bytes, Dict[str, str]]:
     options = [
         f"--gpu-architecture={arch}",
         *_BASE_OPTIONS,
-        *_DEFINES,
+        *_defines(a_split),
         *(f"-I{path}" for path in includes),
     ]
     version = compiler.nvrtc_version()
@@ -174,11 +177,13 @@ def _compile(source: Path, arch: str) -> Tuple[bytes, Dict[str, str]]:
 class BwdLibrary:
     """The backward module loaded into one device's primary context."""
 
-    def __init__(self, device: int):
+    def __init__(self, device: int, a_split: bool = False):
         from cudnn._device import _device_handle
 
         self.device = int(device)
-        self.cubin, self.lowered = _compile(KERNEL_DIR / KERNEL_BODY, _arch_for_device(device))
+        self.a_split = bool(a_split)
+        self.smem_prep = SMEM_PREP_A_SPLIT if a_split else SMEM_PREP
+        self.cubin, self.lowered = _compile(KERNEL_DIR / KERNEL_BODY, _arch_for_device(device), self.a_split)
         # Hold our own reference on the primary context: a module dies with its
         # context, and nothing else need have retained it on this device.
         self._device_handle = _device_handle(self.device)
@@ -189,7 +194,7 @@ class BwdLibrary:
             # Raise the dynamic shared-memory ceiling once per function. Every
             # one of these kernels asks for far more than the 48 KB default.
             for expression in _NAME_EXPRESSIONS:
-                want = SMEM_BWD if expression.startswith("k_bwd") else SMEM_OPTIN
+                want = SMEM_BWD if expression.startswith("k_bwd") else max(SMEM_OPTIN, self.smem_prep)
                 self._set_smem(self._lookup(expression), expression, want)
 
     def __del__(self):
@@ -224,12 +229,13 @@ class BwdLibrary:
             return self._lookup(name)
 
 
-def library(device: int) -> BwdLibrary:
+def library(device: int, a_split: bool = False) -> BwdLibrary:
     with _LOCK:
-        lib = _LIBRARIES.get(int(device))
+        key = (int(device), bool(a_split))
+        lib = _LIBRARIES.get(key)
         if lib is None:
-            lib = BwdLibrary(int(device))
-            _LIBRARIES[int(device)] = lib
+            lib = BwdLibrary(int(device), bool(a_split))
+            _LIBRARIES[key] = lib
         return lib
 
 
@@ -341,13 +347,15 @@ def launch(
     n_heads: int,
     n_seqs: int,
     scale: float,
+    a_split: bool = False,
 ) -> None:
-    """One backward pass: k_meta (varlen only), k_prep, k_scan_t, k_bwd.
+    """One backward pass: k_meta (varlen only), k_prep, k_scan_t, k_bwd. ``a_split``: k_prep keeps A as a bf16
+    head + tail (KDA_BWD_A_SPLIT).
 
     All tensor arguments are device addresses; ``scale`` is the query scale the
     forward applied. Restated from the artifact's ``kda_bwd_launch``.
     """
-    lib = library(device)
+    lib = library(device, a_split)
     ws, ncs, _ = _layout(workspace, total_tokens, n_heads, n_seqs)
     T, H, N = int(total_tokens), int(n_heads), int(n_seqs)
 
@@ -381,7 +389,7 @@ def launch(
             lib.function(f"k_prep<{'true' if full else 'false'}>"),
             grid=(ncs, H, 1),
             block=(PNT, 1, 1),
-            dynamic_smem=SMEM_PREP,
+            dynamic_smem=lib.smem_prep,
             stream=stream,
             params=prep,
             what=f"k_prep(NCS={ncs}, H={H}, full={full})",

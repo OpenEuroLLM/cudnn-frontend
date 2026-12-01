@@ -533,7 +533,16 @@ static constexpr int MST = 67;  // spread FP32 triangular rows across SMEM banks
 // The four anchored k operands of the Aqk / M sweep are held at once (64 KB)
 // instead of one tile rebuilt per sub-block: the sweep then runs without a
 // single barrier between its four products, and they overlap freely.
-static constexpr int SMEM_PREP = 16384 * 4 + 65536 + 8192 * 2 + 64 * GST * 4 + (64 * MST + 64 * 64) * 4 + 256 + 4096;
+// KDA_BWD_A_SPLIT (OpenEuroLLM, 2026-12-01): A = (I+M)^-1 is exact in fp32 (sAf) but its products w = A kb and
+// u = A vb ran on one bf16 copy; for an exactly marginal head (beta = 2 on a unit key, no decay) the recomputed
+// chunk-to-chunk state then explodes like the forward's. With the define A is kept as a bf16 head (sAb) + tail (sAlo,
+// 8 KB more shared memory) and both products run twice into the same fp32 accumulators. Amat (k_bwd's copy, used for
+// within-chunk gradient products only) stays the bf16 head. Without the define nothing changes.
+#ifndef KDA_BWD_A_SPLIT
+#define KDA_BWD_A_SPLIT 0
+#endif
+static constexpr int SMEM_PREP = 16384 * 4 + 65536 + 8192 * 2 + 64 * GST * 4 + (64 * MST + 64 * 64) * 4 + 256 + 4096 +
+                                 (KDA_BWD_A_SPLIT ? 8192 : 0);
 
 template <bool FULL>
 __global__
@@ -579,6 +588,9 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     float* sAf   = sM + 64 * MST;                            // [64][64]
     float* sBeta = sAf + 64 * 64;                            // 256B
     float* sT    = sBeta + 64;                               // 4K
+#if KDA_BWD_A_SPLIT
+    bf16* sAlo = reinterpret_cast<bf16*>(sT + 1024);  // 8K  A - bf16(A), swizzled as sAb
+#endif
 
     // Per-thread tile walks: the row step (32 for 16B units, 16 for 8B units) is
     // a multiple of 8, so the xor swizzle term is invariant and every address is
@@ -857,6 +869,10 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
         const int i = (tid >> 5) + m * 16, j = (tid & 31) * 2;
         const float2 v                                    = *reinterpret_cast<const float2*>(sAf + i * 64 + j);
         *reinterpret_cast<uint32_t*>(sAb + swz(i, j, 64)) = bf2(v.x, v.y);
+#if KDA_BWD_A_SPLIT
+        *reinterpret_cast<uint32_t*>(sAlo + swz(i, j, 64)) =
+            bf2(v.x - __bfloat162float(__float2bfloat16_rn(v.x)), v.y - __bfloat162float(__float2bfloat16_rn(v.y)));
+#endif
     }
     __syncthreads();
 
@@ -897,6 +913,9 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
         float acc[TL::TPW][4];
         zero_acc<TL::TPW>(acc);
         gemm_acc<64, 128, 64, 16, 0, 1, 64, 128>(acc, sAb, sB1, warp, lane);
+#if KDA_BWD_A_SPLIT
+        gemm_acc<64, 128, 64, 16, 0, 1, 64, 128>(acc, sAlo, sB1, warp, lane);
+#endif
 #pragma unroll
         for (int j = 0; j < TL::TPW; ++j) {
             const int o0 = swz(TL::mi(warp, j) * 16 + (lane >> 2), TL::ni(warp, j) * 8 + ((lane & 3) << 1), 128);
@@ -929,6 +948,9 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
         float acc[TL::TPW][4];
         zero_acc<TL::TPW>(acc);
         gemm_acc<64, 128, 64, 16, 0, 1, 64, 128>(acc, sAb, sB1, warp, lane);
+#if KDA_BWD_A_SPLIT
+        gemm_acc<64, 128, 64, 16, 0, 1, 64, 128>(acc, sAlo, sB1, warp, lane);
+#endif
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < TL::TPW; ++j) {

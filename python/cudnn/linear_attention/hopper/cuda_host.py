@@ -38,6 +38,9 @@ BLOCK = 128
 FLAG_L2NORM = 1
 FLAG_SAFE_GATE = 2
 FLAG_BETA_SIGMOID = 4
+# Not an input fusion: keep the 16x16 inverse Tinv as a bf16 head + tail (KDA_FLAG_TINV_SPLIT in the body), for
+# exactly marginal heads (beta = 2 reflections without decay). One extra 16x16 bf16 tile of shared memory.
+FLAG_TINV_SPLIT = 8
 
 # 1/sqrt(128): the kernel's documented default query scale.
 DEFAULT_Q_SCALE = 0.08838834764831845
@@ -48,7 +51,11 @@ DEFAULT_Q_SCALE = 0.08838834764831845
 # struct ever changes this becomes a compile error naming this constant rather
 # than an undersized shared-memory allocation.
 SMEM_BYTES = 94464
-_SMEM_DEFINE = (f"-DKDA_FUSED_SMEM_BYTES={SMEM_BYTES}",)
+SMEM_BYTES_TINV_SPLIT = SMEM_BYTES + 768  # + bf16 tlo[16 * 24]: 95232, still a multiple of the 128 B alignment
+
+
+def smem_bytes(flags: int) -> int:
+    return SMEM_BYTES_TINV_SPLIT if flags & FLAG_TINV_SPLIT else SMEM_BYTES
 
 
 def _defines(flags: int, gqa: bool = False):
@@ -59,7 +66,8 @@ def _defines(flags: int, gqa: bool = False):
     compile_cubin keys its on-disk cache on the option list, so each combination
     gets its own cubin and they cannot collide.
     """
-    return (*_SMEM_DEFINE, f"-DKDA_FUSED_FLAGS={int(flags)}", f"-DKDA_FUSED_GQA={int(bool(gqa))}")
+    return (f"-DKDA_FUSED_SMEM_BYTES={smem_bytes(flags)}", f"-DKDA_FUSED_FLAGS={int(flags)}",
+            f"-DKDA_FUSED_GQA={int(bool(gqa))}")
 
 
 # The campaign kernel targets ~264 resident CTAs; a launch splits each sequence
@@ -137,7 +145,7 @@ def launch(
     ``dt_bias`` are read only when ``FLAG_SAFE_GATE`` is set and may be 0
     otherwise.
     """
-    smem = SMEM_BYTES
+    smem = smem_bytes(flags)
     func = _library(device, flags, (n_qk_heads or n_heads) != n_heads).function(KERNEL_NAME, dynamic_smem=smem)
     p = pieces_per_sequence(total_tokens, n_seqs, n_heads)
 

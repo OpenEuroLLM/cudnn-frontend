@@ -325,6 +325,18 @@ struct __align__(128) Raw {
 };
 static_assert(sizeof(Raw) == 20864, "raw layout");
 
+// KDA_FLAG_TINV_SPLIT (OpenEuroLLM, 2026-12-01): Tinv = (I + M)^-1 is exact in fp32 registers but was stored as one
+// bf16 tile; for an exactly marginal head (beta = 2 on a unit key, a reflection, no decay) that rounding gives the
+// chunk-to-chunk state transition a gain > 1 and the state explodes although the recurrence is bounded. With the flag
+// Tinv is kept as a bf16 head + bf16 tail (tib + tlo, ~16 mantissa bits) and both Tinv products (W and V) run twice
+// into the same fp32 accumulators. Without the flag the layout and code are unchanged.
+#define KDA_FLAG_TINV_SPLIT 8
+#if defined(KDA_FUSED_FLAGS) && (KDA_FUSED_FLAGS & KDA_FLAG_TINV_SPLIT)
+#define KDA_TINV_SPLIT 1
+#else
+#define KDA_TINV_SPLIT 0
+#endif
+
 struct __align__(128) FusedSmem {
     Record st[kNS];
     Raw raw[kNR];
@@ -334,6 +346,9 @@ struct __align__(128) FusedSmem {
     float prod[kChunk * kPS];
     bf16 tib[kChunk * kLdT];
     float red[128];
+#if KDA_TINV_SPLIT
+    bf16 tlo[kChunk * kLdT];  // Tinv - bf16(Tinv): the tail of the split
+#endif
 };
 
 DEV void
@@ -570,7 +585,7 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
         // exactly once. (The warm-up probe reads g earlier, which is why IT
         // transforms on read instead of in place.) load_raw overwrites the
         // buffer before it is reused, so nothing compounds.
-        if (flags) {
+        if (flags & (KDA_FLAG_L2NORM | KDA_FLAG_SAFE_GATE | KDA_FLAG_BETA_SIGMOID)) {  // the input fusions only
             // Rows past the end of the sequence were zero-filled by the load
             // predicate, and the rest of the kernel relies on that: a padded
             // gate must stay 0 and a padded beta must stay 0. Both transforms
@@ -802,7 +817,13 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
             }
             if (col < kChunk) {
 #pragma unroll
-                for (int r = 0; r < kChunk; ++r) sm.tib[r * kLdT + col] = __float2bfloat16_rn(ti[r]);
+                for (int r = 0; r < kChunk; ++r) {
+                    const bf16 hi          = __float2bfloat16_rn(ti[r]);
+                    sm.tib[r * kLdT + col] = hi;
+#if KDA_TINV_SPLIT
+                    sm.tlo[r * kLdT + col] = __float2bfloat16_rn(ti[r] - __bfloat162float(hi));
+#endif
+                }
             }
         }
         __syncthreads();
@@ -811,6 +832,10 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
             const int lcol = 8 * (lane >> 4);
             uint32_t ti[4];
             ldm4(ti, &sm.tib[lrow * kLdT + lcol]);
+#if KDA_TINV_SPLIT
+            uint32_t tl[4];
+            ldm4(tl, &sm.tlo[lrow * kLdT + lcol]);
+#endif
 #pragma unroll
             uint32_t bwv[2][2][4];
 #pragma unroll
@@ -833,6 +858,12 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
                 mma16816(cw + 4, ti, bw[2], bw[3]);
                 mma16816(cv, ti, bv[0], bv[1]);
                 mma16816(cv + 4, ti, bv[2], bv[3]);
+#if KDA_TINV_SPLIT
+                mma16816(cw, tl, bw[0], bw[1]);
+                mma16816(cw + 4, tl, bw[2], bw[3]);
+                mma16816(cv, tl, bv[0], bv[1]);
+                mma16816(cv + 4, tl, bv[2], bv[3]);
+#endif
                 // Publish both 16x16 tiles straight out of the accumulators.  Element
                 // pair (2e, 2e+1) is two adjacent channels, which is two adjacent bf16
                 // in both destination layouts, so each tile costs four 4 B stores
